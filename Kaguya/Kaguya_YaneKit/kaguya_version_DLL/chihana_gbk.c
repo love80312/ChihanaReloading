@@ -1,13 +1,21 @@
 /* chihana_gbk.c -- version.dll 代理 DLL：讓 Kaguya 遊戲在簡中區域(ACP 936)下正確顯示指定 GBK 欄位
  *
- * ChihanaGBK v2.4.2.1
+ * ChihanaGBK v2.4.2.2
  *
- * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte：
+ * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte（沿用 v2.4.2.1）：
  *   1. Query/Convert 配對不再依賴 Debug 設定。
  *   2. 配對狀態依執行緒及 ReaderWrap 巢狀層級隔離。
  *   3. 僅在參數完全相符、CP936、wl=-1、need=sl+1 時增加 1 byte。
  *   4. 其他 WCTMB 呼叫維持原始容量及參數。
  *   5. Debug=2 的目的緩衝區快照仍只讀取原始 sl 範圍，不修改緩衝區。
+ *
+ * v2.4.2.2 新增：
+ *   6. +1 修正再加三道防護：Query/Convert 兩個呼叫位置都必須在主 EXE 映像內；
+ *      目的緩衝區的 need 位元組必須是可寫入的已提交記憶體；need 不得超過 64 KB。
+ *   7. [Font] Charset 驗證：只接受 134、1(DEFAULT_CHARSET)、0(=自動，等同 134)。
+ *      其他值（例如 136 Big5、128 日文）與 GBK 文字不相容，會寫入警告並改用 134。
+ *      此警告與 HeightScale 超出範圍的訊息不受 Debug 設定影響，一律寫入 Log。
+ *   8. 以具名常數取代 932/936/134 字面值；消除 -Wall -Wextra 警告。
  *
  * 保留：CP936 / CP932 路由、五個 params ReaderWrap、FLS、
  * GBK 標點及全形空白修補、字型 Hook、UTF-8 Log 與 LastError 保護。
@@ -27,10 +35,17 @@
 #include "kaguya_scan.h"
 #include "chihana_version.h"
 
+/* ---------------- 常數 ---------------- */
+
+#define CP_SJIS_TEXT        932    /* 資源名、一般文字：Shift-JIS（與封包內名稱一致） */
+#define CP_GBK_TEXT         936    /* ReaderWrap 內的五個 params 顯示欄位：GBK */
+#define GBK_CHARSET         134    /* GB2312_CHARSET：GDI 依字型字集決定 ANSI 文字的解碼頁 */
+#define PLUS1_MAX_CAPACITY  65536  /* 條件式 +1 的需求容量上限（防呆） */
+
 /* ---------------- 設定 ---------------- */
 
 static char g_face[LF_FACESIZE] = "SimHei";
-static int  g_charset = 134;
+static int  g_charset = GBK_CHARSET;
 static int  g_weight = 0;
 static int  g_hscale = 100;
 static int  g_debug = 0;
@@ -79,9 +94,7 @@ static DWORD exe_rva_from_address(DWORD address) {
 
 /* ---------------- UTF-8 Log ---------------- */
 
-static void logf_(const char *fmt, ...) {
-    if (!g_debug) return;
-
+static void log_vwrite_(const char *fmt, va_list ap) {
     char line[4096];
 
     int prefix = snprintf(
@@ -95,9 +108,6 @@ static void logf_(const char *fmt, ...) {
     if (prefix < 0 || prefix >= (int)sizeof(line) - 3)
         return;
 
-    va_list ap;
-    va_start(ap, fmt);
-
     int body_cap = (int)sizeof(line) - prefix - 3;
 
     int body_len = vsnprintf(
@@ -106,8 +116,6 @@ static void logf_(const char *fmt, ...) {
         fmt,
         ap
     );
-
-    va_end(ap);
 
     if (body_len < 0)
         return;
@@ -137,6 +145,24 @@ static void logf_(const char *fmt, ...) {
     fwrite(line, 1, total, f);
 
     fclose(f);
+}
+
+/* 一般 Log：只在 Debug>=1 時寫入。 */
+static void logf_(const char *fmt, ...) {
+    if (!g_debug) return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    log_vwrite_(fmt, ap);
+    va_end(ap);
+}
+
+/* 警告：無論 Debug 設定都寫入。只用於設定錯誤這類使用者必須看見的訊息。 */
+static void warnf_(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_vwrite_(fmt, ap);
+    va_end(ap);
 }
 
 /*
@@ -330,17 +356,17 @@ static void load_real_version(void) {
     if (!g_realVer)
         return;
 
-    p_GFVI = (PFN_GFVI)GetProcAddress(
+    p_GFVI = (PFN_GFVI)(void *)GetProcAddress(
         g_realVer,
         "GetFileVersionInfoA"
     );
 
-    p_GFVIS = (PFN_GFVIS)GetProcAddress(
+    p_GFVIS = (PFN_GFVIS)(void *)GetProcAddress(
         g_realVer,
         "GetFileVersionInfoSizeA"
     );
 
-    p_VQV = (PFN_VQV)GetProcAddress(
+    p_VQV = (PFN_VQV)(void *)GetProcAddress(
         g_realVer,
         "VerQueryValueA"
     );
@@ -504,6 +530,42 @@ static BOOL snapshot_output_buffer(
     SetLastError(saved_error);
 
     return ok && got == request;
+}
+
+/*
+ * 檢查 [p, p+n) 是否整段都是已提交、可寫入、非 guard 的記憶體。
+ * 供條件式 +1 使用：只有確認多出的 1 byte 位於可寫入記憶體時才放大容量。
+ * VirtualQuery 失敗時可能改變 LastError，呼叫端須自行保存與還原。
+ */
+static BOOL range_writable(const void *p, SIZE_T n) {
+    const BYTE *cur = (const BYTE *)p;
+    const BYTE *end = cur + n;
+
+    if (!p || n == 0 || end < cur)
+        return FALSE;
+
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0)
+            return FALSE;
+
+        if (mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            return FALSE;
+
+        const BYTE *region_end =
+            (const BYTE *)mbi.BaseAddress + mbi.RegionSize;
+
+        if (region_end <= cur)
+            return FALSE;
+
+        cur = region_end;
+    }
+
+    return TRUE;
 }
 
 /* ---------------- hooks ---------------- */
@@ -736,7 +798,7 @@ static int WINAPI My_WCTMB(
 
     /* ReaderWrap 內固定 CP936；範圍外維持 CP932。 */
     if (cp == CP_THREAD_ACP)
-        cp = in_reader ? 936 : 932;
+        cp = in_reader ? CP_GBK_TEXT : CP_SJIS_TEXT;
 
     BOOL is_query =
         (s == NULL && sl == 0);
@@ -818,15 +880,22 @@ static int WINAPI My_WCTMB(
                  * 4. CP936。
                  * 5. cchWideChar = -1。
                  * 6. Query need 恰好比 sl 多 1 byte。
+                 * 7. Query 與 Convert 兩個呼叫位置都在主 EXE 映像內。
+                 * 8. 目的緩衝區的 need 位元組是可寫入的已提交記憶體。
+                 * 9. need 不超過 PLUS1_MAX_CAPACITY。
                  *
                  * 使用 Query 回傳的實際需求容量，不自行計算 sl+1。
                  */
                 if (s != NULL &&
-                    cp == 936 &&
+                    cp == CP_GBK_TEXT &&
                     wl == -1 &&
                     sl >= 0 &&
                     paired_required > sl &&
-                    paired_required - sl == 1) {
+                    paired_required - sl == 1 &&
+                    paired_required <= PLUS1_MAX_CAPACITY &&
+                    caller_rva != 0xFFFFFFFFUL &&
+                    query_caller_rva != 0xFFFFFFFFUL &&
+                    range_writable(s, (SIZE_T)paired_required)) {
 
                     api_sl = paired_required;
                     fix_plus1 = TRUE;
@@ -1479,7 +1548,7 @@ static void read_ini(void) {
         GetPrivateProfileIntA(
             "Font",
             "Charset",
-            134,
+            GBK_CHARSET,
             ini
         );
 
@@ -1499,8 +1568,29 @@ static void read_ini(void) {
             ini
         );
 
-    if (g_hscale < 10 || g_hscale > 1000)
+    if (g_hscale < 10 || g_hscale > 1000) {
+        warnf_("WARNING: [Font] HeightScale=%d 超出 10..1000，已改用 100。", g_hscale);
         g_hscale = 100;
+    }
+
+    /*
+     * 字元集必須與「文字位元組的實際編碼」一致：
+     * GDI 畫 ANSI 文字時，依字型字集決定用哪個碼頁解碼位元組。
+     * 本 DLL 的文字固定為 GBK，所以只接受 134、1(DEFAULT_CHARSET，由系統碼頁 936 決定)
+     * 與 0(=自動，等同 134)。其他值（例如 136 Big5、128 日文）會讓 GBK 位元組被
+     * 錯誤解碼而整片亂碼，因此改用 134 並寫入警告。
+     * EncodingEnabled=0 時不套用字元集，不需驗證。
+     */
+    if (g_encoding_enabled) {
+        if (g_charset == 0) {
+            g_charset = GBK_CHARSET;
+        } else if (g_charset != GBK_CHARSET && g_charset != 1) {
+            warnf_("WARNING: [Font] Charset=%d 與 GBK 文字不相容（應為 %d 或 1），已改用 %d。"
+                   "字元集必須與文字位元組的實際編碼一致。",
+                   g_charset, GBK_CHARSET, GBK_CHARSET);
+            g_charset = GBK_CHARSET;
+        }
+    }
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -1563,19 +1653,19 @@ static void init(void) {
         GetModuleHandleA("kernel32.dll");
 
     real_CFIA =
-        (PFN_CFIA)GetProcAddress(
+        (PFN_CFIA)(void *)GetProcAddress(
             gdi,
             "CreateFontIndirectA"
         );
 
     real_WCTMB =
-        (PFN_WCTMB)GetProcAddress(
+        (PFN_WCTMB)(void *)GetProcAddress(
             k32,
             "WideCharToMultiByte"
         );
 
     real_LLA =
-        (PFN_LLA)GetProcAddress(
+        (PFN_LLA)(void *)GetProcAddress(
             k32,
             "LoadLibraryA"
         );
@@ -1625,13 +1715,13 @@ static void init(void) {
             GetModuleHandleA("user32.dll");
 
         real_CWEA =
-            (PFN_CWEA)GetProcAddress(
+            (PFN_CWEA)(void *)GetProcAddress(
                 u32,
                 "CreateWindowExA"
             );
 
         real_SWTA =
-            (PFN_SWTA)GetProcAddress(
+            (PFN_SWTA)(void *)GetProcAddress(
                 u32,
                 "SetWindowTextA"
             );
