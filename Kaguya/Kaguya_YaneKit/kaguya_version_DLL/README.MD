@@ -1,4 +1,4 @@
-# ChihanaGBK v2.4.2.2
+# ChihanaGBK v2.4.3.0
 
 Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulator) 啟動下，讓遊戲正確顯示 GBK 文字。所有修補都在記憶體中進行，**原版 exe 不會被修改**。
 
@@ -7,10 +7,17 @@ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulat
 ## 安裝
 
 1. 將 `version.dll` 與 `ChihanaGBK.ini` 放在遊戲 exe（例如 `Start.exe`）同一個資料夾。
-2. 用「轉簡中」啟動遊戲。
-3. 遊戲 exe 必須匯入 `VERSION.dll`。資料夾裡若已有別的 `version.dll` 會被取代。
+2. （選用）在同一資料夾建立 `fonts` 資料夾，放入要使用的 `.ttf`／`.ttc`／`.otf`，字型不必安裝到系統（見〈私有字型〉）。
+3. 用「轉簡中」啟動遊戲。
+4. 遊戲 exe 必須匯入 `VERSION.dll`。資料夾裡若已有別的 `version.dll` 會被取代。
 
 最低系統需求：Windows Vista 以上（使用 `FlsAlloc`、`InitOnceExecuteOnce`）。
+
+## v2.4.3.0 變更
+
+- **私有字型載入**：新增 `[Font] FontDir`（預設 `fonts`）。啟動時把資料夾內的 `.ttf`／`.ttc`／`.otf` 以 `FR_PRIVATE` 載入，字型不必安裝到系統。
+- **原版 version.dll 載入失敗不再靜默**：記錄失敗階段與錯誤碼寫入 Log（不受 `Debug` 影響），預設再跳出一次警告訊息（`[Options] ShowErrors=0` 可關閉）。原版缺少匯出函式時，對應的匯出函式回傳 `FALSE`／`0` 並設定 `ERROR_PROC_NOT_FOUND`。
+- 新增 `ShowErrors` 設定；`ChihanaGBK.ini` 與資源說明同步更新。
 
 ## v2.4.2.2 變更
 
@@ -63,10 +70,12 @@ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulat
 ```ini
 [Options]
 EncodingEnabled=1
+ShowErrors=1
 Debug=0
 
 [Font]
 Face=LXGW Wenkai TC Medium
+FontDir=fonts
 Charset=134
 Weight=0
 HeightScale=100
@@ -99,15 +108,53 @@ ExtraSites=
 
 `EncodingEnabled=0` 時不套用也不驗證此值。
 
-### Face、Weight、HeightScale
+### ShowErrors
 
-- `Face`：字型家族名稱，需已安裝；留空代表不替換字型名稱。
+- `1`（預設）：載入 Windows 系統的原版 `version.dll` 失敗時，跳出一次警告訊息。
+- `0`：只寫入 Log。無論設定為何，錯誤都會寫入 `ChihanaGBK.log`。
+
+### Face、FontDir、Weight、HeightScale
+
+- `Face`：字型**家族名稱**（不是檔名），必須是已安裝在系統、或已由 `FontDir` 載入的字型；留空代表不替換字型名稱。
+- `FontDir`：私有字型資料夾，見〈私有字型〉。
 - `Weight`：`lfWeight` 小於 400 的字型改成此值（遊戲預設 300）；`0` 不改，粗體不受影響。
 - `HeightScale`：字高縮放百分比，有效範圍 10..1000，超出會寫入警告並改用 100。文字框排版由遊戲計算，放太大可能超出文字框。
 
 ### ExtraSites
 
 額外要改用 CP936 轉碼的 params 欄位讀取點位址，逗號分隔（例如 `0x42CA25,0x42CB10`）。只有掃描成功時有效；每個位址都會先驗證確實是對 reader 的 `call` 才會修補。
+
+## 私有字型
+
+讓字型不必安裝到系統就能使用：
+
+1. 在遊戲資料夾建立 `fonts`（或用 `FontDir` 指定其他位置，相對路徑以 exe 所在資料夾為基準，也可填絕對路徑）。
+2. 放入 `.ttf`、`.ttc`、`.otf`（副檔名不分大小寫；子資料夾不會掃描；最多載入 512 個檔案）。
+3. 把 `Face` 設成該字型的**家族名稱**（在字型預覽或字型設定中看到的名稱，不是檔名）。
+
+行為與限制：
+
+- 以 `AddFontResourceExW(..., FR_PRIVATE, ...)` 載入，字型只對這個遊戲程序有效，程序結束即釋放，不會改動系統。
+- 載入發生在 DLL 初始化時（第一次呼叫版本查詢函式時）。若遊戲在那之前就建立了字型，這些字型不會用到私有字型；可用 `Debug=1` 檢查 Log 的順序。不受 `EncodingEnabled` 影響。
+- 資料夾不存在或沒有字型檔時直接略過（`Debug=1` 時會寫入 Log）。找到字型檔但全部載入失敗，會寫入警告。
+- `Face` 與字型家族名稱不符時，Windows 會自行替換字型；請核對名稱。
+- 字型檔的授權由使用者自行確認。
+
+## 錯誤回報
+
+DLL 啟動時要先載入 Windows 系統目錄的原版 `version.dll`，再轉接遊戲的版本查詢呼叫。若載入失敗：
+
+| 階段 | 情況 |
+|---|---|
+| 取不到系統目錄 | 無法組出原版 DLL 路徑 |
+| 載入失敗 | `LoadLibraryA` 失敗，Log 會記錄路徑與錯誤碼 |
+| 缺少匯出函式 | 原版缺少 `GetFileVersionInfoA`、`GetFileVersionInfoSizeA`、`VerQueryValueA` 其中之一 |
+
+處理方式：
+
+- 一律寫入 `ChihanaGBK.log`（不受 `Debug` 影響）。
+- `ShowErrors=1` 時跳出**一次**警告訊息（不在初始化回呼內顯示，避免訊息迴圈重入）。
+- 對應的匯出函式回傳 `FALSE`／`0` 並設定 `ERROR_PROC_NOT_FOUND`，而不是靜默失敗。
 
 ## WCTMB 容量差 1 byte 的修正
 
@@ -140,7 +187,7 @@ ExtraSites=
 
 ## 既有功能
 
-UTF-8 Debug Log（含 PID／TID）、`LastError` 保護、IAT Hook、FLS 每執行緒狀態、`ReaderWrap`（堆疊在 stdcall 與 cdecl 兩種情況下皆平衡）、五個 params 欄位掃描、`ExtraSites`、GBK 標點與空白修補、字型 Hook（含 `Lib\Graphics.dll` 等動態載入模組）、`InitOnce` 延後初始化、三個 ANSI 版本 API 匯出。
+私有字型載入、原版 version.dll 載入失敗回報、UTF-8 Debug Log（含 PID／TID）、`LastError` 保護、IAT Hook、FLS 每執行緒狀態、`ReaderWrap`（堆疊在 stdcall 與 cdecl 兩種情況下皆平衡）、五個 params 欄位掃描、`ExtraSites`、GBK 標點與空白修補、字型 Hook（含 `Lib\Graphics.dll` 等動態載入模組）、`InitOnce` 延後初始化、三個 ANSI 版本 API 匯出。
 
 `kaguya_scan.h` 本次未修改。
 

@@ -1,6 +1,6 @@
 /* chihana_gbk.c -- version.dll 代理 DLL：讓 Kaguya 遊戲在簡中區域(ACP 936)下正確顯示指定 GBK 欄位
  *
- * ChihanaGBK v2.4.2.2
+ * ChihanaGBK v2.4.3.0
  *
  * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte（沿用 v2.4.2.1）：
  *   1. Query/Convert 配對不再依賴 Debug 設定。
@@ -16,6 +16,13 @@
  *      其他值（例如 136 Big5、128 日文）與 GBK 文字不相容，會寫入警告並改用 134。
  *      此警告與 HeightScale 超出範圍的訊息不受 Debug 設定影響，一律寫入 Log。
  *   8. 以具名常數取代 932/936/134 字面值；消除 -Wall -Wextra 警告。
+ *
+ * v2.4.3.0 新增：
+ *   9. 載入系統原版 version.dll 失敗時不再靜默：記錄失敗階段與錯誤碼並寫入 Log
+ *      （不受 Debug 影響），預設再顯示一次警告訊息（[Options] ShowErrors=0 可關閉）。
+ *      原版缺少匯出函式時，匯出函式回傳 FALSE/0 並設定 ERROR_PROC_NOT_FOUND。
+ *  10. [Font] FontDir：啟動時以 FR_PRIVATE 載入資料夾內的 .ttf/.ttc/.otf，
+ *      字型不必安裝在系統（只對本程序有效，程序結束即釋放）。
  *
  * 保留：CP936 / CP932 路由、五個 params ReaderWrap、FLS、
  * GBK 標點及全形空白修補、字型 Hook、UTF-8 Log 與 LastError 保護。
@@ -41,6 +48,7 @@
 #define CP_GBK_TEXT         936    /* ReaderWrap 內的五個 params 顯示欄位：GBK */
 #define GBK_CHARSET         134    /* GB2312_CHARSET：GDI 依字型字集決定 ANSI 文字的解碼頁 */
 #define PLUS1_MAX_CAPACITY  65536  /* 條件式 +1 的需求容量上限（防呆） */
+#define MAX_FONT_FILES      512    /* FontDir 最多載入的字型檔數（防呆） */
 
 /* ---------------- 設定 ---------------- */
 
@@ -48,6 +56,8 @@ static char g_face[LF_FACESIZE] = "SimHei";
 static int  g_charset = GBK_CHARSET;
 static int  g_weight = 0;
 static int  g_hscale = 100;
+static int  g_show_errors = 1;      /* 1 = 原版 version.dll 載入失敗時顯示訊息 */
+static char g_font_dir[MAX_PATH] = "fonts";  /* 空字串 = 不載入私有字型 */
 static int  g_debug = 0;
 static int  g_encoding_enabled = 1;
 static char g_logpath[MAX_PATH];
@@ -264,6 +274,28 @@ static BOOL ansi_to_utf8(
 
 static HMODULE g_realVer;
 
+/*
+ * 載入原版 version.dll 發生在讀取 ini 之前，此時 Log 路徑尚未決定，
+ * 所以先把結果記在這裡，等 init() 讀完 ini 後再回報。
+ */
+enum {
+    RV_OK = 0,
+    RV_NO_SYSDIR,     /* 取不到系統目錄，或路徑過長 */
+    RV_LOAD_FAILED,   /* LoadLibraryA 失敗 */
+    RV_MISSING_EXPORT /* 載入成功，但缺少需要的匯出函式 */
+};
+
+typedef struct {
+    int   stage;
+    DWORD lastError;
+    char  path[MAX_PATH];
+    char  missing[160];   /* 缺少的匯出函式名稱，逗號分隔 */
+} RealVerStatus;
+
+static RealVerStatus g_realVerStatus;
+static volatile LONG g_pending_error;  /* 1 = 有待顯示的錯誤訊息 */
+static volatile LONG g_error_shown;    /* 1 = 已顯示過（每個程序只顯示一次） */
+
 typedef BOOL (WINAPI *PFN_GFVI)(
     LPCSTR, DWORD, DWORD, LPVOID
 );
@@ -298,7 +330,12 @@ BOOL WINAPI GetFileVersionInfoA(
 
     SetLastError(saved);
 
-    return p_GFVI ? p_GFVI(a, b, c, d) : FALSE;
+    if (!p_GFVI) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+
+    return p_GFVI(a, b, c, d);
 }
 
 __declspec(dllexport)
@@ -315,7 +352,12 @@ DWORD WINAPI GetFileVersionInfoSizeA(
 
     SetLastError(saved);
 
-    return p_GFVIS ? p_GFVIS(a, b) : 0;
+    if (!p_GFVIS) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return 0;
+    }
+
+    return p_GFVIS(a, b);
 }
 
 __declspec(dllexport)
@@ -334,11 +376,33 @@ BOOL WINAPI VerQueryValueA(
 
     SetLastError(saved);
 
-    return p_VQV ? p_VQV(a, b, c, d) : FALSE;
+    if (!p_VQV) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+
+    return p_VQV(a, b, c, d);
+}
+
+static void note_missing_export(const char *name) {
+    size_t used = strlen(g_realVerStatus.missing);
+    size_t need = strlen(name) + (used ? 2 : 0);
+
+    if (used + need + 1 > sizeof(g_realVerStatus.missing))
+        return;
+
+    if (used) {
+        g_realVerStatus.missing[used++] = ',';
+        g_realVerStatus.missing[used++] = ' ';
+    }
+
+    memcpy(g_realVerStatus.missing + used, name, strlen(name) + 1);
 }
 
 static void load_real_version(void) {
     char p[MAX_PATH];
+
+    memset(&g_realVerStatus, 0, sizeof(g_realVerStatus));
 
     UINT n = GetSystemDirectoryA(p, MAX_PATH);
 
@@ -346,15 +410,24 @@ static void load_real_version(void) {
 
     if (!n ||
         n >= MAX_PATH ||
-        n + sizeof(suffix) > MAX_PATH)
+        n + sizeof(suffix) > MAX_PATH) {
+
+        g_realVerStatus.stage = RV_NO_SYSDIR;
+        g_realVerStatus.lastError = GetLastError();
         return;
+    }
 
     memcpy(p + n, suffix, sizeof(suffix));
 
+    lstrcpynA(g_realVerStatus.path, p, sizeof(g_realVerStatus.path));
+
     g_realVer = LoadLibraryA(p);
 
-    if (!g_realVer)
+    if (!g_realVer) {
+        g_realVerStatus.stage = RV_LOAD_FAILED;
+        g_realVerStatus.lastError = GetLastError();
         return;
+    }
 
     p_GFVI = (PFN_GFVI)(void *)GetProcAddress(
         g_realVer,
@@ -370,6 +443,20 @@ static void load_real_version(void) {
         g_realVer,
         "VerQueryValueA"
     );
+
+    if (!p_GFVI)
+        note_missing_export("GetFileVersionInfoA");
+
+    if (!p_GFVIS)
+        note_missing_export("GetFileVersionInfoSizeA");
+
+    if (!p_VQV)
+        note_missing_export("VerQueryValueA");
+
+    if (g_realVerStatus.missing[0]) {
+        g_realVerStatus.stage = RV_MISSING_EXPORT;
+        g_realVerStatus.lastError = ERROR_PROC_NOT_FOUND;
+    }
 }
 
 /* ---------------- IAT 修補 ---------------- */
@@ -1535,12 +1622,29 @@ static void read_ini(void) {
             ini
         );
 
+    g_show_errors =
+        GetPrivateProfileIntA(
+            "Options",
+            "ShowErrors",
+            1,
+            ini
+        ) != 0;
+
     GetPrivateProfileStringA(
         "Font",
         "Face",
         "SimHei",
         g_face,
         LF_FACESIZE,
+        ini
+    );
+
+    GetPrivateProfileStringA(
+        "Font",
+        "FontDir",
+        "fonts",
+        g_font_dir,
+        sizeof(g_font_dir),
         ini
     );
 
@@ -1595,6 +1699,261 @@ static void read_ini(void) {
 
 /* ---------------- 初始化 ---------------- */
 
+/* ---------------- 錯誤回報：載入原版 version.dll ---------------- */
+
+static void report_real_version_status(void) {
+    if (g_realVerStatus.stage == RV_OK)
+        return;
+
+    char path_utf8[MAX_PATH * 4];
+
+    if (!ansi_to_utf8(g_realVerStatus.path, path_utf8, sizeof(path_utf8)))
+        lstrcpynA(path_utf8, "<ANSI-to-UTF-8 failed>", sizeof(path_utf8));
+
+    switch (g_realVerStatus.stage) {
+
+    case RV_NO_SYSDIR:
+        warnf_("ERROR: 無法取得系統目錄，因此無法載入原版 version.dll（錯誤碼 %lu）。"
+               "遊戲呼叫版本查詢函式時會失敗。",
+               (unsigned long)g_realVerStatus.lastError);
+        break;
+
+    case RV_LOAD_FAILED:
+        warnf_("ERROR: 無法載入原版 version.dll：%s（錯誤碼 %lu）。"
+               "遊戲呼叫版本查詢函式時會失敗。",
+               path_utf8,
+               (unsigned long)g_realVerStatus.lastError);
+        break;
+
+    default:
+        warnf_("ERROR: 原版 version.dll 缺少匯出函式：%s（%s）。"
+               "對應的版本查詢函式會失敗。",
+               g_realVerStatus.missing,
+               path_utf8);
+        break;
+    }
+
+    if (g_show_errors)
+        InterlockedExchange(&g_pending_error, 1);
+}
+
+/*
+ * 顯示一次錯誤訊息。刻意在 InitOnce 回呼之外、由第一個匯出函式呼叫者執行，
+ * 避免在 InitOnce 內進入訊息迴圈。
+ */
+static void show_pending_error(void) {
+    if (!g_pending_error)
+        return;
+
+    if (InterlockedCompareExchange(&g_error_shown, 1, 0) != 0)
+        return;
+
+    WCHAR text[768];
+
+    wsprintfW(
+        text,
+        L"ChihanaGBK：%ls（錯誤碼 %lu）。\n\n"
+        L"遊戲的版本查詢功能將無法運作，可能導致遊戲異常。\n"
+        L"請確認 Windows 系統檔案完整，或暫時移除這個 version.dll。\n"
+        L"詳細資訊請見遊戲資料夾內的 ChihanaGBK.log。",
+        g_realVerStatus.stage == RV_MISSING_EXPORT
+            ? L"原版 version.dll 缺少需要的函式"
+            : L"無法載入 Windows 系統的 version.dll",
+        (unsigned long)g_realVerStatus.lastError
+    );
+
+    MessageBoxW(
+        NULL,
+        text,
+        L"ChihanaGBK",
+        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND
+    );
+}
+
+/* ---------------- 私有字型載入（FontDir） ---------------- */
+
+typedef int (WINAPI *PFN_AFRE)(LPCWSTR, DWORD, PVOID);
+
+static BOOL wide_to_utf8(const WCHAR *w, char *out, int cap) {
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL) > 0;
+}
+
+static BOOL has_font_ext(const WCHAR *name) {
+    int n = lstrlenW(name);
+
+    if (n < 5)  /* 至少 "x.ttf" */
+        return FALSE;
+
+    const WCHAR *e = name + n - 4;
+
+    return lstrcmpiW(e, L".ttf") == 0 ||
+           lstrcmpiW(e, L".ttc") == 0 ||
+           lstrcmpiW(e, L".otf") == 0;
+}
+
+/*
+ * 掃描 dir（結尾不含反斜線）內的字型檔，並以 FR_PRIVATE 載入。
+ * 回傳找到的字型檔數；列舉失敗（資料夾不存在等）回傳 -1。
+ * ok / fail 回報載入成功與失敗的檔案數。
+ */
+static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
+    WCHAR pattern[MAX_PATH];
+    WCHAR full[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    int files = 0;
+    int dl = lstrlenW(dir);
+
+    *ok = 0;
+    *fail = 0;
+
+    if (dl <= 0 || dl + 3 > MAX_PATH)
+        return -1;
+
+    lstrcpyW(pattern, dir);
+    lstrcatW(pattern, L"\\*");
+
+    HANDLE h = FindFirstFileW(pattern, &fd);
+
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+
+        if (!has_font_ext(fd.cFileName))
+            continue;
+
+        if (files >= MAX_FONT_FILES)
+            break;
+
+        files++;
+
+        if (dl + 1 + lstrlenW(fd.cFileName) >= MAX_PATH) {
+            (*fail)++;
+            continue;
+        }
+
+        lstrcpyW(full, dir);
+        lstrcatW(full, L"\\");
+        lstrcatW(full, fd.cFileName);
+
+        if (add(full, FR_PRIVATE, NULL) > 0) {
+            (*ok)++;
+
+            if (g_debug) {
+                char u[MAX_PATH * 4];
+
+                if (wide_to_utf8(full, u, sizeof(u)))
+                    logf_("FontDir: loaded %s", u);
+            }
+        } else {
+            (*fail)++;
+
+            char u[MAX_PATH * 4];
+
+            if (!wide_to_utf8(full, u, sizeof(u)))
+                lstrcpynA(u, "<UTF-8 failed>", sizeof(u));
+
+            warnf_("WARNING: FontDir 無法載入字型檔：%s（錯誤碼 %lu）",
+                   u, (unsigned long)GetLastError());
+        }
+
+    } while (FindNextFileW(h, &fd));
+
+    FindClose(h);
+
+    return files;
+}
+
+static void load_private_fonts(void) {
+    if (!g_font_dir[0]) {
+        logf_("FontDir: disabled (empty)");
+        return;
+    }
+
+    WCHAR dirw[MAX_PATH] = {0};
+    WCHAR full[MAX_PATH] = {0};
+    WCHAR exew[MAX_PATH] = {0};
+
+    if (!MultiByteToWideChar(CP_ACP, 0, g_font_dir, -1, dirw, MAX_PATH)) {
+        warnf_("WARNING: [Font] FontDir 無法轉換成寬字元，已略過私有字型載入。");
+        return;
+    }
+
+    /* 去掉結尾的 \ 或 / */
+    int dl = lstrlenW(dirw);
+
+    while (dl > 0 && (dirw[dl - 1] == L'\\' || dirw[dl - 1] == L'/'))
+        dirw[--dl] = 0;
+
+    if (dl == 0) {
+        logf_("FontDir: disabled (empty path)");
+        return;
+    }
+
+    BOOL absolute = (dirw[1] == L':') ||
+                    (dirw[0] == L'\\' && dirw[1] == L'\\');
+
+    if (absolute) {
+        lstrcpyW(full, dirw);
+    } else {
+        DWORD n = GetModuleFileNameW(NULL, exew, MAX_PATH);
+
+        if (!n || n >= MAX_PATH) {
+            warnf_("WARNING: 無法取得 EXE 路徑，已略過 FontDir。");
+            return;
+        }
+
+        WCHAR *slash = NULL;
+
+        for (WCHAR *q = exew; *q; q++)
+            if (*q == L'\\')
+                slash = q;
+
+        if (slash)
+            *slash = 0;
+
+        if (lstrlenW(exew) + 1 + dl >= MAX_PATH) {
+            warnf_("WARNING: [Font] FontDir 路徑過長，已略過。");
+            return;
+        }
+
+        lstrcpyW(full, exew);
+        lstrcatW(full, L"\\");
+        lstrcatW(full, dirw);
+    }
+
+    PFN_AFRE add = (PFN_AFRE)(void *)GetProcAddress(
+        GetModuleHandleA("gdi32.dll"),
+        "AddFontResourceExW"
+    );
+
+    if (!add) {
+        warnf_("WARNING: 找不到 AddFontResourceExW，已略過 FontDir。");
+        return;
+    }
+
+    int ok = 0, fail = 0;
+    int files = scan_font_dir(full, add, &ok, &fail);
+
+    char u[MAX_PATH * 4];
+
+    if (!wide_to_utf8(full, u, sizeof(u)))
+        lstrcpynA(u, "<UTF-8 failed>", sizeof(u));
+
+    if (files < 0) {
+        logf_("FontDir: %s 不存在或無法列舉，已略過", u);
+    } else if (files == 0) {
+        logf_("FontDir: %s 內沒有 .ttf/.ttc/.otf", u);
+    } else {
+        logf_("FontDir: %s 找到 %d 個字型檔，成功 %d、失敗 %d", u, files, ok, fail);
+
+        if (ok == 0)
+            warnf_("WARNING: FontDir 找到 %d 個字型檔但全部載入失敗：%s", files, u);
+    }
+}
+
 static void init(void) {
 
     read_ini();
@@ -1626,6 +1985,9 @@ static void init(void) {
         g_weight,
         g_hscale
     );
+
+    report_real_version_status();
+    load_private_fonts();
 
     HMODULE exe = GetModuleHandleA(NULL);
 
@@ -1981,12 +2343,17 @@ static BOOL CALLBACK initialize_once(
 }
 
 static BOOL ensure_initialized(void) {
-    return InitOnceExecuteOnce(
+    BOOL ok = InitOnceExecuteOnce(
         &g_initOnce,
         initialize_once,
         NULL,
         NULL
     );
+
+    if (ok)
+        show_pending_error();
+
+    return ok;
 }
 
 /* ---------------- DllMain ---------------- */

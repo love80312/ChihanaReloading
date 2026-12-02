@@ -20,7 +20,7 @@ BEGIN
             VALUE "ProductVersion",   CHIHANA_VER_STR
             VALUE "InternalName",     "version.dll"
             VALUE "OriginalFilename", "version.dll"
-            VALUE "Comments",         "版本 " CHIHANA_VER_STR "（" CHIHANA_BUILD_DATE "）。固定 GBK(CP936)：ReaderWrap 內五個 params 顯示欄位用 CP936（含僅限主 EXE 呼叫、需寫入驗證的容量差 1 byte 條件式修正），其他文字維持 CP932；[Font] Charset 只接受 134/1/0；WCTMB 診斷（Debug=2）；不支援 Big5 950。"
+            VALUE "Comments",         "版本 " CHIHANA_VER_STR "（" CHIHANA_BUILD_DATE "）。固定 GBK(CP936)：ReaderWrap 內五個 params 顯示欄位用 CP936（含僅限主 EXE 呼叫、需寫入驗證的容量差 1 byte 條件式修正），其他文字維持 CP932；[Font] Charset 只接受 134/1/0；FontDir 私有字型載入（.ttf/.ttc/.otf）；原版 version.dll 載入失敗回報；WCTMB 診斷（Debug=2）；不支援 Big5 950。"
             VALUE "LegalCopyright",   "ChihanaGBK 本地化輔助工具，僅供個人學習與本地化使用"
             VALUE "PrivateBuild",     CHIHANA_BUILD_DATE
         END
