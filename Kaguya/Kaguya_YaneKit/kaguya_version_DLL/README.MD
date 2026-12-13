@@ -1,4 +1,4 @@
-# ChihanaGBK v2.4.3.0
+# ChihanaGBK v2.4.4.0
 
 Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulator) 啟動下，讓遊戲正確顯示 GBK 文字。所有修補都在記憶體中進行，**原版 exe 不會被修改**。
 
@@ -7,11 +7,18 @@ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulat
 ## 安裝
 
 1. 將 `version.dll` 與 `ChihanaGBK.ini` 放在遊戲 exe（例如 `Start.exe`）同一個資料夾。
-2. （選用）在同一資料夾建立 `fonts` 資料夾，放入要使用的 `.ttf`／`.ttc`／`.otf`，字型不必安裝到系統（見〈私有字型〉）。
+2. （選用）把要使用的 `.ttf`／`.ttc`／`.otf` 放在**同一個資料夾**（與 `version.dll` 並排），不必安裝到系統，也不必設定字型名稱；沒放字型檔就使用 ini 的系統字型（見〈本地字型〉）。
 3. 用「轉簡中」啟動遊戲。
 4. 遊戲 exe 必須匯入 `VERSION.dll`。資料夾裡若已有別的 `version.dll` 會被取代。
 
 最低系統需求：Windows Vista 以上（使用 `FlsAlloc`、`InitOnceExecuteOnce`）。
+
+## v2.4.4.0 變更
+
+- **本地字型改為「`version.dll` 同資料夾」並自動採用**：不再需要 `fonts` 子資料夾。字型檔放在 `version.dll` 旁邊即可，載入後會讀出字型檔內的**家族名稱**自動當作字型，不必再讓 `Face` 與字型檔名稱相符。
+- **沒有字型檔才用系統字型**：資料夾內沒有字型檔、或讀取／載入失敗時，退回 `[Font] Face` 指定的系統字型。
+- 新增 `FontFile`（資料夾內有多個字型檔時指定要採用哪一個）與 `LocalFont`（`0` = 停用本地字型）；`FontDir` 預設改為空（= DLL 所在資料夾），仍可指定子資料夾或絕對路徑。
+- 字型名稱解析器不信任檔案內容：所有位移與長度都經過檢查，名稱含控制字元（含 NUL）一律拒絕。
 
 ## v2.4.3.0 變更
 
@@ -75,7 +82,9 @@ Debug=0
 
 [Font]
 Face=LXGW Wenkai TC Medium
-FontDir=fonts
+LocalFont=1
+FontDir=
+FontFile=
 Charset=134
 Weight=0
 HeightScale=100
@@ -115,8 +124,8 @@ ExtraSites=
 
 ### Face、FontDir、Weight、HeightScale
 
-- `Face`：字型**家族名稱**（不是檔名），必須是已安裝在系統、或已由 `FontDir` 載入的字型；留空代表不替換字型名稱。
-- `FontDir`：私有字型資料夾，見〈私有字型〉。
+- `Face`：**系統字型**的家族名稱（不是檔名），在沒有本地字型時使用；必須是已安裝在系統的字型；留空代表不替換字型名稱。
+- `LocalFont`、`FontDir`、`FontFile`：本地字型設定，見〈本地字型〉。
 - `Weight`：`lfWeight` 小於 400 的字型改成此值（遊戲預設 300）；`0` 不改，粗體不受影響。
 - `HeightScale`：字高縮放百分比，有效範圍 10..1000，超出會寫入警告並改用 100。文字框排版由遊戲計算，放太大可能超出文字框。
 
@@ -124,20 +133,32 @@ ExtraSites=
 
 額外要改用 CP936 轉碼的 params 欄位讀取點位址，逗號分隔（例如 `0x42CA25,0x42CB10`）。只有掃描成功時有效；每個位址都會先驗證確實是對 reader 的 `call` 才會修補。
 
-## 私有字型
+## 本地字型
 
-讓字型不必安裝到系統就能使用：
+字型檔放在 **`version.dll` 旁邊**，DLL 會自動載入並採用；沒有字型檔才使用 ini 的系統字型。
 
-1. 在遊戲資料夾建立 `fonts`（或用 `FontDir` 指定其他位置，相對路徑以 exe 所在資料夾為基準，也可填絕對路徑）。
-2. 放入 `.ttf`、`.ttc`、`.otf`（副檔名不分大小寫；子資料夾不會掃描；最多載入 512 個檔案）。
-3. 把 `Face` 設成該字型的**家族名稱**（在字型預覽或字型設定中看到的名稱，不是檔名）。
+### 取用順序
 
-行為與限制：
+1. `version.dll` 所在資料夾（或 `FontDir` 指定的資料夾）內的 `.ttf`／`.ttc`／`.otf`：以 `AddFontResourceExW(..., FR_PRIVATE, ...)` 載入，並讀出字型檔內的家族名稱，自動作為字型。
+2. 沒有字型檔、或讀取／載入失敗：維持 `[Font] Face` 指定的系統字型。
 
-- 以 `AddFontResourceExW(..., FR_PRIVATE, ...)` 載入，字型只對這個遊戲程序有效，程序結束即釋放，不會改動系統。
-- 載入發生在 DLL 初始化時（第一次呼叫版本查詢函式時）。若遊戲在那之前就建立了字型，這些字型不會用到私有字型；可用 `Debug=1` 檢查 Log 的順序。不受 `EncodingEnabled` 影響。
-- 資料夾不存在或沒有字型檔時直接略過（`Debug=1` 時會寫入 Log）。找到字型檔但全部載入失敗，會寫入警告。
-- `Face` 與字型家族名稱不符時，Windows 會自行替換字型；請核對名稱。
+### 設定
+
+| 設定 | 說明 |
+|---|---|
+| `LocalFont` | `1`（預設）啟用；`0` 不載入、不採用資料夾內的字型，一律用 `Face` |
+| `FontDir` | 留空 = `version.dll` 所在資料夾（預設）；填子資料夾（例如 `fonts`）= 以 DLL 資料夾為基準的相對路徑；也可填絕對路徑或網路路徑 |
+| `FontFile` | 資料夾內有多個字型檔時，指定要採用的檔名（不分大小寫）；留空 = 取檔名排序第一個 |
+
+### 行為與限制
+
+- 字型只對這個遊戲程序有效，程序結束即釋放，不會改動系統；不受 `EncodingEnabled` 影響。
+- 資料夾內**所有**字型檔都會被載入（最多 512 個，不含子資料夾），但只**採用**一個（`FontFile` 指定的，或檔名排序第一個）。
+- 採用的是字型檔 `name` 表的家族名稱（`nameID 1`，也是 GDI 使用的名稱；優先 Windows 英文名稱）。`.ttc` 取第一個字型。家族名稱超過 31 個字元，或含有目前系統碼頁無法表示的字元時，無法採用，會寫入警告並改用 `Face`。
+- `FontFile` 指定的檔案不存在或載入失敗時，**不會**偷偷改用別的字型檔，而是寫入警告並改用 `Face`。
+- 資料夾不存在或沒有字型檔時直接略過（`Debug=1` 時會寫入 Log）；找到字型檔但全部載入失敗，會寫入警告。
+- 載入發生在 DLL 初始化時（第一次呼叫版本查詢函式時）。若遊戲在那之前就建立了字型，這些字型不會用到本地字型；可用 `Debug=1` 檢查 Log 的順序。
+- 注意：遊戲資料夾裡若剛好有別的字型檔（例如遊戲自己附的），預設會取檔名排序第一個。想避免請設定 `FontFile`，或把 `LocalFont` 設成 `0`。
 - 字型檔的授權由使用者自行確認。
 
 ## 錯誤回報
@@ -187,7 +208,7 @@ DLL 啟動時要先載入 Windows 系統目錄的原版 `version.dll`，再轉�
 
 ## 既有功能
 
-私有字型載入、原版 version.dll 載入失敗回報、UTF-8 Debug Log（含 PID／TID）、`LastError` 保護、IAT Hook、FLS 每執行緒狀態、`ReaderWrap`（堆疊在 stdcall 與 cdecl 兩種情況下皆平衡）、五個 params 欄位掃描、`ExtraSites`、GBK 標點與空白修補、字型 Hook（含 `Lib\Graphics.dll` 等動態載入模組）、`InitOnce` 延後初始化、三個 ANSI 版本 API 匯出。
+本地字型（同資料夾自動採用）、原版 version.dll 載入失敗回報、UTF-8 Debug Log（含 PID／TID）、`LastError` 保護、IAT Hook、FLS 每執行緒狀態、`ReaderWrap`（堆疊在 stdcall 與 cdecl 兩種情況下皆平衡）、五個 params 欄位掃描、`ExtraSites`、GBK 標點與空白修補、字型 Hook（含 `Lib\Graphics.dll` 等動態載入模組）、`InitOnce` 延後初始化、三個 ANSI 版本 API 匯出。
 
 `kaguya_scan.h` 本次未修改。
 

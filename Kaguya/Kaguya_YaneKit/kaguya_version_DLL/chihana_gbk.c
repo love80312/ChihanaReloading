@@ -1,6 +1,6 @@
 /* chihana_gbk.c -- version.dll 代理 DLL：讓 Kaguya 遊戲在簡中區域(ACP 936)下正確顯示指定 GBK 欄位
  *
- * ChihanaGBK v2.4.3.0
+ * ChihanaGBK v2.4.4.0
  *
  * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte（沿用 v2.4.2.1）：
  *   1. Query/Convert 配對不再依賴 Debug 設定。
@@ -23,6 +23,15 @@
  *      原版缺少匯出函式時，匯出函式回傳 FALSE/0 並設定 ERROR_PROC_NOT_FOUND。
  *  10. [Font] FontDir：啟動時以 FR_PRIVATE 載入資料夾內的 .ttf/.ttc/.otf，
  *      字型不必安裝在系統（只對本程序有效，程序結束即釋放）。
+ *
+ * v2.4.4.0 變更（本地字型改為「DLL 同資料夾」並自動採用）：
+ *  11. 預設掃描 version.dll 所在資料夾（FontDir 留空）；FontDir 可指定子資料夾或絕對路徑，
+ *      相對路徑以 DLL 資料夾為基準。
+ *  12. 載入後讀取字型檔 name 表的家族名稱（nameID 1，即 GDI 使用的 Face 名稱）並自動採用，
+ *      不必再讓 Face 與字型檔名稱相符；多個字型檔時以 FontFile 指定，未指定則取檔名排序第一個。
+ *  13. 沒有字型檔、或讀取/載入失敗時，退回 ini [Font] Face 指定的系統字型。
+ *  14. [Font] LocalFont=0 可停用本地字型（強制使用 Face）。
+ *  15. 字型名稱解析器不信任檔案內容：所有位移與長度都經過檢查，名稱含控制字元（含 NUL）一律拒絕。
  *
  * 保留：CP936 / CP932 路由、五個 params ReaderWrap、FLS、
  * GBK 標點及全形空白修補、字型 Hook、UTF-8 Log 與 LastError 保護。
@@ -57,7 +66,9 @@ static int  g_charset = GBK_CHARSET;
 static int  g_weight = 0;
 static int  g_hscale = 100;
 static int  g_show_errors = 1;      /* 1 = 原版 version.dll 載入失敗時顯示訊息 */
-static char g_font_dir[MAX_PATH] = "fonts";  /* 空字串 = 不載入私有字型 */
+static char g_font_dir[MAX_PATH] = "";       /* 空字串 = DLL 所在資料夾；可填子資料夾或絕對路徑 */
+static char g_font_file[MAX_PATH] = "";      /* 空字串 = 取檔名排序第一個 */
+static int  g_local_font = 1;                /* 1 = 載入並採用 DLL 資料夾內的字型 */
 static int  g_debug = 0;
 static int  g_encoding_enabled = 1;
 static char g_logpath[MAX_PATH];
@@ -1639,12 +1650,29 @@ static void read_ini(void) {
         ini
     );
 
+    g_local_font =
+        GetPrivateProfileIntA(
+            "Font",
+            "LocalFont",
+            1,
+            ini
+        ) != 0;
+
     GetPrivateProfileStringA(
         "Font",
         "FontDir",
-        "fonts",
+        "",
         g_font_dir,
         sizeof(g_font_dir),
+        ini
+    );
+
+    GetPrivateProfileStringA(
+        "Font",
+        "FontFile",
+        "",
+        g_font_file,
+        sizeof(g_font_file),
         ini
     );
 
@@ -1770,7 +1798,14 @@ static void show_pending_error(void) {
     );
 }
 
-/* ---------------- 私有字型載入（FontDir） ---------------- */
+/* ---------------- 本地字型（DLL 同資料夾） ---------------- */
+
+/*
+ * 取用順序：
+ *   1. version.dll 所在資料夾（或 FontDir 指定資料夾）內的 .ttf/.ttc/.otf
+ *      → 以 FR_PRIVATE 載入，並讀出字型家族名稱自動作為 Face。
+ *   2. 沒有字型檔、或讀取/載入失敗 → 維持 ini [Font] Face 指定的系統字型。
+ */
 
 typedef int (WINAPI *PFN_AFRE)(LPCWSTR, DWORD, PVOID);
 
@@ -1791,12 +1826,243 @@ static BOOL has_font_ext(const WCHAR *name) {
            lstrcmpiW(e, L".otf") == 0;
 }
 
+/* ===== sfnt 'name' 表解析：取出家族名稱（nameID 1，GDI 使用的 Face 名稱） ===== */
+
+typedef BOOL (*FONT_READ_FN)(void *ctx, DWORD offset, void *buf, DWORD size);
+
+static unsigned be16(const BYTE *p) {
+    return ((unsigned)p[0] << 8) | (unsigned)p[1];
+}
+
+static DWORD be32(const BYTE *p) {
+    return ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) |
+           ((DWORD)p[2] << 8)  |  (DWORD)p[3];
+}
+
+/*
+ * 以 rd 讀取字型資料（可為檔案或記憶體），支援 TrueType(0x00010000/'true')、
+ * OpenType('OTTO') 與 TrueType Collection('ttcf'，取第一個字型)。
+ * 所有位移與長度都經過檢查，不信任檔案內容；名稱含控制字元（含 NUL）一律拒絕。
+ * 名稱選擇優先序：Windows 英文(0x0409) > Windows 其他語言 > Unicode 平台 > Mac Roman。
+ * 成功回傳 TRUE，out 為 NUL 結尾的 UTF-16 字串（最多 cap-1 個字元）。
+ */
+static BOOL font_family_from_reader(FONT_READ_FN rd, void *ctx, WCHAR *out, int cap) {
+    BYTE hdr[12];
+    DWORD sfnt = 0;
+
+    if (cap < 2 || !rd(ctx, 0, hdr, sizeof(hdr)))
+        return FALSE;
+
+    if (memcmp(hdr, "ttcf", 4) == 0) {
+        BYTE first[4];
+        DWORD fonts = be32(hdr + 8);
+
+        if (fonts == 0 || fonts > 256 || !rd(ctx, 12, first, sizeof(first)))
+            return FALSE;
+
+        sfnt = be32(first);
+
+        if (sfnt < 16 || sfnt > 0x7FFFFF00UL || !rd(ctx, sfnt, hdr, sizeof(hdr)))
+            return FALSE;
+    }
+
+    if (be32(hdr) != 0x00010000UL &&
+        memcmp(hdr, "true", 4) != 0 &&
+        memcmp(hdr, "OTTO", 4) != 0)
+        return FALSE;
+
+    unsigned ntab = be16(hdr + 4);
+
+    if (ntab == 0 || ntab > 64)
+        return FALSE;
+
+    BYTE dir[64 * 16];
+
+    if (!rd(ctx, sfnt + 12, dir, ntab * 16))
+        return FALSE;
+
+    DWORD name_off = 0, name_len = 0;
+
+    for (unsigned i = 0; i < ntab; i++) {
+        const BYTE *e = dir + i * 16;
+
+        if (memcmp(e, "name", 4) == 0) {
+            name_off = be32(e + 8);
+            name_len = be32(e + 12);
+            break;
+        }
+    }
+
+    if (name_off == 0 || name_off > 0x7FFFFF00UL || name_len < 6)
+        return FALSE;
+
+    BYTE nh[6];
+
+    if (!rd(ctx, name_off, nh, sizeof(nh)))
+        return FALSE;
+
+    unsigned count   = be16(nh + 2);
+    unsigned str_off = be16(nh + 4);
+
+    if (count == 0 || count > 2048 || 6UL + (DWORD)count * 12 > name_len)
+        return FALSE;
+
+    BYTE recs[2048 * 12];
+
+    if (!rd(ctx, name_off + 6, recs, count * 12))
+        return FALSE;
+
+    int      best_score = 0;
+    unsigned best_plat = 0, best_len = 0, best_off = 0;
+
+    for (unsigned i = 0; i < count; i++) {
+        const BYTE *r = recs + i * 12;
+        unsigned plat = be16(r + 0);
+        unsigned enc  = be16(r + 2);
+        unsigned lang = be16(r + 4);
+        unsigned id   = be16(r + 6);
+        unsigned len  = be16(r + 8);
+        unsigned off  = be16(r + 10);
+
+        if (id != 1 || len == 0 || len > 128)
+            continue;
+
+        if ((unsigned long)str_off + off + len > name_len)
+            continue;
+
+        int score = 0;
+
+        if (plat == 3 && (enc == 1 || enc == 10))
+            score = (lang == 0x0409) ? 100 : 80;
+        else if (plat == 0)
+            score = 60;
+        else if (plat == 1 && enc == 0)
+            score = 40;
+
+        if (score > best_score) {
+            best_score = score;
+            best_plat  = plat;
+            best_len   = len;
+            best_off   = off;
+        }
+    }
+
+    if (!best_score)
+        return FALSE;
+
+    BYTE str[128];
+
+    if (!rd(ctx, name_off + str_off + best_off, str, best_len))
+        return FALSE;
+
+    unsigned n;
+
+    if (best_plat == 1) {
+        n = best_len;
+
+        if (n > (unsigned)cap - 1)
+            return FALSE;
+
+        for (unsigned i = 0; i < n; i++) {
+            /* 只接受可見的 ASCII；控制字元（含 NUL）與高位元一律拒絕 */
+            if (str[i] < 0x20 || str[i] >= 0x7F)
+                return FALSE;
+
+            out[i] = (WCHAR)str[i];
+        }
+    } else {
+        if (best_len & 1)
+            return FALSE;
+
+        n = best_len / 2;
+
+        if (n > (unsigned)cap - 1)
+            return FALSE;
+
+        for (unsigned i = 0; i < n; i++) {
+            out[i] = (WCHAR)be16(str + i * 2);
+
+            /* 家族名稱不應含控制字元；內嵌 NUL 會讓字串被截成空白或過短 */
+            if (out[i] < 0x20)
+                return FALSE;
+        }
+    }
+
+    out[n] = 0;
+
+    return n > 0;
+}
+
+static BOOL file_reader(void *ctx, DWORD offset, void *buf, DWORD size) {
+    HANDLE h = (HANDLE)ctx;
+    DWORD got = 0;
+
+    if (offset > 0x7FFFFFFFUL)
+        return FALSE;
+
+    if (SetFilePointer(h, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER &&
+        GetLastError() != NO_ERROR)
+        return FALSE;
+
+    return ReadFile(h, buf, size, &got, NULL) && got == size;
+}
+
+static BOOL read_font_family_name(const WCHAR *path, WCHAR *out, int cap) {
+    HANDLE h = CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+
+    if (h == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    BOOL ok = font_family_from_reader(file_reader, h, out, cap);
+
+    CloseHandle(h);
+
+    return ok;
+}
+
+/* UTF-16 家族名稱 → 目前 ANSI 碼頁（LOGFONTA 用）。有字元無法轉換時失敗。 */
+static BOOL family_to_ansi(const WCHAR *fam, char *out, int cap) {
+    BOOL used_default = FALSE;
+
+    int n = WideCharToMultiByte(
+        CP_ACP,
+        0,
+        fam,
+        -1,
+        out,
+        cap,
+        NULL,
+        &used_default
+    );
+
+    return n > 0 && !used_default;
+}
+
 /*
  * 掃描 dir（結尾不含反斜線）內的字型檔，並以 FR_PRIVATE 載入。
  * 回傳找到的字型檔數；列舉失敗（資料夾不存在等）回傳 -1。
  * ok / fail 回報載入成功與失敗的檔案數。
+ * chosen 取得「要採用的字型檔名」（只含檔名；載入成功者才會被選）：
+ *   prefer 非空 → 檔名（不分大小寫）等於 prefer 者；
+ *   否則        → 檔名排序第一個。
+ * 沒有符合者 chosen 為空字串。
  */
-static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
+static int scan_font_dir(
+    const WCHAR *dir,
+    PFN_AFRE add,
+    const WCHAR *prefer,
+    WCHAR *chosen,
+    int *ok,
+    int *fail
+) {
     WCHAR pattern[MAX_PATH];
     WCHAR full[MAX_PATH];
     WIN32_FIND_DATAW fd;
@@ -1805,6 +2071,7 @@ static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
 
     *ok = 0;
     *fail = 0;
+    chosen[0] = 0;
 
     if (dl <= 0 || dl + 3 > MAX_PATH)
         return -1;
@@ -1845,7 +2112,14 @@ static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
                 char u[MAX_PATH * 4];
 
                 if (wide_to_utf8(full, u, sizeof(u)))
-                    logf_("FontDir: loaded %s", u);
+                    logf_("Font: loaded %s", u);
+            }
+
+            if (prefer && prefer[0]) {
+                if (lstrcmpiW(fd.cFileName, prefer) == 0)
+                    lstrcpyW(chosen, fd.cFileName);
+            } else if (!chosen[0] || lstrcmpiW(fd.cFileName, chosen) < 0) {
+                lstrcpyW(chosen, fd.cFileName);
             }
         } else {
             (*fail)++;
@@ -1855,7 +2129,7 @@ static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
             if (!wide_to_utf8(full, u, sizeof(u)))
                 lstrcpynA(u, "<UTF-8 failed>", sizeof(u));
 
-            warnf_("WARNING: FontDir 無法載入字型檔：%s（錯誤碼 %lu）",
+            warnf_("WARNING: 無法載入字型檔：%s（錯誤碼 %lu）",
                    u, (unsigned long)GetLastError());
         }
 
@@ -1866,62 +2140,90 @@ static int scan_font_dir(const WCHAR *dir, PFN_AFRE add, int *ok, int *fail) {
     return files;
 }
 
+/* 取得模組所在資料夾（結尾不含反斜線）。 */
+static BOOL module_folder(HMODULE m, WCHAR *out, int cap) {
+    DWORD n = GetModuleFileNameW(m, out, (DWORD)cap);
+
+    if (!n || n >= (DWORD)cap)
+        return FALSE;
+
+    WCHAR *slash = NULL;
+
+    for (WCHAR *q = out; *q; q++)
+        if (*q == L'\\')
+            slash = q;
+
+    if (!slash)
+        return FALSE;
+
+    *slash = 0;
+
+    return TRUE;
+}
+
 static void load_private_fonts(void) {
-    if (!g_font_dir[0]) {
-        logf_("FontDir: disabled (empty)");
+    if (!g_local_font) {
+        logf_("Font: LocalFont=0，不載入本地字型，使用 Face=%s", g_face);
         return;
     }
 
-    WCHAR dirw[MAX_PATH] = {0};
-    WCHAR full[MAX_PATH] = {0};
-    WCHAR exew[MAX_PATH] = {0};
+    WCHAR base[MAX_PATH]    = {0};
+    WCHAR dirw[MAX_PATH]    = {0};
+    WCHAR full[MAX_PATH]    = {0};
+    WCHAR preferw[MAX_PATH] = {0};
+    WCHAR chosen[MAX_PATH]  = {0};
 
-    if (!MultiByteToWideChar(CP_ACP, 0, g_font_dir, -1, dirw, MAX_PATH)) {
-        warnf_("WARNING: [Font] FontDir 無法轉換成寬字元，已略過私有字型載入。");
+    /* 基準資料夾：version.dll 所在資料夾；取不到時退回 EXE 資料夾。 */
+    HMODULE self = NULL;
+
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)(void *)load_private_fonts,
+            &self))
+        self = NULL;
+
+    if (!(self && module_folder(self, base, MAX_PATH)) &&
+        !module_folder(NULL, base, MAX_PATH)) {
+        warnf_("WARNING: 無法取得 DLL／EXE 所在資料夾，已略過本地字型，使用 Face=%s",
+               g_face);
         return;
     }
 
-    /* 去掉結尾的 \ 或 / */
-    int dl = lstrlenW(dirw);
+    /* FontDir：空白 = 基準資料夾；絕對路徑照用；相對路徑以基準資料夾為準。 */
+    if (g_font_dir[0]) {
+        if (!MultiByteToWideChar(CP_ACP, 0, g_font_dir, -1, dirw, MAX_PATH)) {
+            warnf_("WARNING: [Font] FontDir 無法轉換成寬字元，已略過本地字型，使用 Face=%s",
+                   g_face);
+            return;
+        }
 
-    while (dl > 0 && (dirw[dl - 1] == L'\\' || dirw[dl - 1] == L'/'))
-        dirw[--dl] = 0;
+        int dl = lstrlenW(dirw);
 
-    if (dl == 0) {
-        logf_("FontDir: disabled (empty path)");
-        return;
+        while (dl > 0 && (dirw[dl - 1] == L'\\' || dirw[dl - 1] == L'/'))
+            dirw[--dl] = 0;
     }
 
-    BOOL absolute = (dirw[1] == L':') ||
-                    (dirw[0] == L'\\' && dirw[1] == L'\\');
-
-    if (absolute) {
+    if (dirw[0] == 0) {
+        lstrcpyW(full, base);
+    } else if (dirw[1] == L':' || (dirw[0] == L'\\' && dirw[1] == L'\\')) {
         lstrcpyW(full, dirw);
     } else {
-        DWORD n = GetModuleFileNameW(NULL, exew, MAX_PATH);
-
-        if (!n || n >= MAX_PATH) {
-            warnf_("WARNING: 無法取得 EXE 路徑，已略過 FontDir。");
+        if (lstrlenW(base) + 1 + lstrlenW(dirw) >= MAX_PATH) {
+            warnf_("WARNING: [Font] FontDir 路徑過長，已略過本地字型，使用 Face=%s", g_face);
             return;
         }
 
-        WCHAR *slash = NULL;
-
-        for (WCHAR *q = exew; *q; q++)
-            if (*q == L'\\')
-                slash = q;
-
-        if (slash)
-            *slash = 0;
-
-        if (lstrlenW(exew) + 1 + dl >= MAX_PATH) {
-            warnf_("WARNING: [Font] FontDir 路徑過長，已略過。");
-            return;
-        }
-
-        lstrcpyW(full, exew);
+        lstrcpyW(full, base);
         lstrcatW(full, L"\\");
         lstrcatW(full, dirw);
+    }
+
+    if (g_font_file[0] &&
+        !MultiByteToWideChar(CP_ACP, 0, g_font_file, -1, preferw, MAX_PATH)) {
+        warnf_("WARNING: [Font] FontFile 無法轉換成寬字元，已略過本地字型，使用 Face=%s",
+               g_face);
+        return;
     }
 
     PFN_AFRE add = (PFN_AFRE)(void *)GetProcAddress(
@@ -1930,28 +2232,75 @@ static void load_private_fonts(void) {
     );
 
     if (!add) {
-        warnf_("WARNING: 找不到 AddFontResourceExW，已略過 FontDir。");
+        warnf_("WARNING: 找不到 AddFontResourceExW，已略過本地字型，使用 Face=%s", g_face);
         return;
     }
 
     int ok = 0, fail = 0;
-    int files = scan_font_dir(full, add, &ok, &fail);
+    int files = scan_font_dir(full, add, preferw, chosen, &ok, &fail);
 
-    char u[MAX_PATH * 4];
+    char dir_u[MAX_PATH * 4];
 
-    if (!wide_to_utf8(full, u, sizeof(u)))
-        lstrcpynA(u, "<UTF-8 failed>", sizeof(u));
+    if (!wide_to_utf8(full, dir_u, sizeof(dir_u)))
+        lstrcpynA(dir_u, "<UTF-8 failed>", sizeof(dir_u));
 
-    if (files < 0) {
-        logf_("FontDir: %s 不存在或無法列舉，已略過", u);
-    } else if (files == 0) {
-        logf_("FontDir: %s 內沒有 .ttf/.ttc/.otf", u);
-    } else {
-        logf_("FontDir: %s 找到 %d 個字型檔，成功 %d、失敗 %d", u, files, ok, fail);
-
-        if (ok == 0)
-            warnf_("WARNING: FontDir 找到 %d 個字型檔但全部載入失敗：%s", files, u);
+    if (files <= 0) {
+        logf_("Font: %s 內沒有字型檔（.ttf/.ttc/.otf），使用系統字型 Face=%s", dir_u, g_face);
+        return;
     }
+
+    logf_("Font: %s 找到 %d 個字型檔，成功 %d、失敗 %d", dir_u, files, ok, fail);
+
+    if (ok == 0) {
+        warnf_("WARNING: 找到 %d 個字型檔但全部載入失敗：%s；使用系統字型 Face=%s",
+               files, dir_u, g_face);
+        return;
+    }
+
+    if (chosen[0] == 0) {
+        warnf_("WARNING: [Font] FontFile=%s 不在 %s 內或載入失敗；使用系統字型 Face=%s",
+               g_font_file, dir_u, g_face);
+        return;
+    }
+
+    char name_u[MAX_PATH * 4];
+
+    if (!wide_to_utf8(chosen, name_u, sizeof(name_u)))
+        lstrcpynA(name_u, "<UTF-8 failed>", sizeof(name_u));
+
+    WCHAR path[MAX_PATH];
+
+    if (lstrlenW(full) + 1 + lstrlenW(chosen) >= MAX_PATH) {
+        warnf_("WARNING: 字型檔路徑過長：%s；使用系統字型 Face=%s", name_u, g_face);
+        return;
+    }
+
+    lstrcpyW(path, full);
+    lstrcatW(path, L"\\");
+    lstrcatW(path, chosen);
+
+    WCHAR family[LF_FACESIZE];
+    char  face_ansi[LF_FACESIZE];
+
+    if (!read_font_family_name(path, family, LF_FACESIZE)) {
+        warnf_("WARNING: 無法讀取字型檔的家族名稱：%s；使用系統字型 Face=%s", name_u, g_face);
+        return;
+    }
+
+    if (!family_to_ansi(family, face_ansi, LF_FACESIZE)) {
+        warnf_("WARNING: 字型家族名稱無法轉成目前系統碼頁：%s；使用系統字型 Face=%s",
+               name_u, g_face);
+        return;
+    }
+
+    char face_u[LF_FACESIZE * 4];
+
+    if (!ansi_to_utf8(face_ansi, face_u, sizeof(face_u)))
+        lstrcpynA(face_u, "<ANSI-to-UTF-8 failed>", sizeof(face_u));
+
+    logf_("Font: 採用本地字型 %s（家族名稱 %s）；ini Face=%s 僅作備援", name_u, face_u, g_face);
+
+    lstrcpynA(g_face, face_ansi, sizeof(g_face));
 }
 
 static void init(void) {
