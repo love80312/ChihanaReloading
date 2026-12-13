@@ -1,0 +1,9 @@
+# 建置產物與預先編譯的二進位檔不放進原始碼資料夾；請發佈在 GitHub Releases
+*.dll
+*.o
+*.obj
+*.exe
+*.zip
+*.log
+build/
+dist/
