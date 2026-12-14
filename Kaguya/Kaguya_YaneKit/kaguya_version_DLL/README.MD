@@ -1,4 +1,4 @@
-# ChihanaGBK v2.4.4.0
+# ChihanaGBK v2.4.5.0
 
 Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulator) 啟動下，讓遊戲正確顯示 GBK 文字。所有修補都在記憶體中進行，**原版 exe 不會被修改**。
 
@@ -12,6 +12,12 @@ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulat
 4. 遊戲 exe 必須匯入 `VERSION.dll`。資料夾裡若已有別的 `version.dll` 會被取代。
 
 最低系統需求：Windows Vista 以上（使用 `FlsAlloc`、`InitOnceExecuteOnce`）。
+
+## v2.4.5.0 變更
+
+- **自動補 CP936 旗標**：只宣告 Big5 等字集的本地字型，Windows 在 `Charset=134` 下會換成別的字型。現在啟動時會在記憶體中補上旗標（原字型檔不變）。`[Font] CharsetFix=0` 可關閉。
+- 只處理資料夾內「被採用」的字型；`Face` 指定的系統字型不處理。OS/2 版本 0 的舊字型無法補，只寫警告。
+- 旗標不會增加字形：字型裡沒有的字仍由系統替代或顯示空白。
 
 ## v2.4.4.0 變更
 

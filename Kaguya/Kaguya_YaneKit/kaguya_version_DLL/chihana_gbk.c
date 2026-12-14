@@ -1,6 +1,6 @@
 /* chihana_gbk.c -- version.dll 代理 DLL：讓 Kaguya 遊戲在簡中區域(ACP 936)下正確顯示指定 GBK 欄位
  *
- * ChihanaGBK v2.4.4.0
+ * ChihanaGBK v2.4.5.0
  *
  * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte（沿用 v2.4.2.1）：
  *   1. Query/Convert 配對不再依賴 Debug 設定。
@@ -23,6 +23,8 @@
  *      原版缺少匯出函式時，匯出函式回傳 FALSE/0 並設定 ERROR_PROC_NOT_FOUND。
  *  10. [Font] FontDir：啟動時以 FR_PRIVATE 載入資料夾內的 .ttf/.ttc/.otf，
  *      字型不必安裝在系統（只對本程序有效，程序結束即釋放）。
+ *
+ * v2.4.5.0 變更：本地字型缺 CP936 旗標時在記憶體中補上（[Font] CharsetFix）。
  *
  * v2.4.4.0 變更（本地字型改為「DLL 同資料夾」並自動採用）：
  *  11. 預設掃描 version.dll 所在資料夾（FontDir 留空）；FontDir 可指定子資料夾或絕對路徑，
@@ -69,6 +71,7 @@ static int  g_show_errors = 1;      /* 1 = 原版 version.dll 載入失敗時顯
 static char g_font_dir[MAX_PATH] = "";       /* 空字串 = DLL 所在資料夾；可填子資料夾或絕對路徑 */
 static char g_font_file[MAX_PATH] = "";      /* 空字串 = 取檔名排序第一個 */
 static int  g_local_font = 1;                /* 1 = 載入並採用 DLL 資料夾內的字型 */
+static int  g_charset_fix = 1;               /* 1 = 本地字型缺 CP936 旗標時在記憶體中補上 */
 static int  g_debug = 0;
 static int  g_encoding_enabled = 1;
 static char g_logpath[MAX_PATH];
@@ -1658,6 +1661,9 @@ static void read_ini(void) {
             ini
         ) != 0;
 
+    g_charset_fix =
+        GetPrivateProfileIntA("Font", "CharsetFix", 1, ini) != 0;
+
     GetPrivateProfileStringA(
         "Font",
         "FontDir",
@@ -2161,6 +2167,145 @@ static BOOL module_folder(HMODULE m, WCHAR *out, int cap) {
     return TRUE;
 }
 
+/* ---------------- 字型 CP936 旗標自動補齊（僅改記憶體） ---------------- */
+
+#define CP936_BYTE_MASK 0x04          /* ulCodePageRange1 bit 18 位於第 2 個位元組 */
+#define MAX_PATCH_FONT  (64UL * 1024UL * 1024UL)
+
+/*
+ * 在單一 sfnt（位移 base）的 OS/2 表補上 CP936 旗標。
+ * 回傳：1 = 已補上；0 = 本來就有；-1 = 無法處理（結構不符或 OS/2 版本 0）。
+ */
+static int patch_sfnt_cp936(BYTE *d, DWORD size, DWORD base) {
+    if (base > size || size - base < 12)
+        return -1;
+
+    DWORD tables = be16(d + base + 4);
+
+    for (DWORD i = 0; i < tables; i++) {
+        DWORD rec = base + 12 + i * 16;
+
+        if (rec > size || size - rec < 16)
+            return -1;
+
+        if (memcmp(d + rec, "OS/2", 4) != 0)
+            continue;
+
+        DWORD off = be32(d + rec + 8);
+        DWORD len = be32(d + rec + 12);
+
+        /* 版本 1 起才有 ulCodePageRange1（位移 78，4 bytes） */
+        if (off > size || len > size - off || len < 82 || be16(d + off) < 1)
+            return -1;
+
+        if (d[off + 79] & CP936_BYTE_MASK)
+            return 0;
+
+        d[off + 79] |= CP936_BYTE_MASK;
+        return 1;
+    }
+
+    return -1;
+}
+
+/* TTF／OTF／TTC。回傳值同上；TTC 只要有一個成員被補上就回 1。 */
+static int patch_font_cp936(BYTE *d, DWORD size) {
+    if (size < 12)
+        return -1;
+
+    if (memcmp(d, "ttcf", 4) != 0)
+        return patch_sfnt_cp936(d, size, 0);
+
+    DWORD n = be32(d + 8);
+    int result = -1;
+
+    if (n == 0 || n > 256 || size - 12 < n * 4)
+        return -1;
+
+    for (DWORD i = 0; i < n; i++) {
+        int r = patch_sfnt_cp936(d, size, be32(d + 12 + i * 4));
+
+        if (r == 1)
+            result = 1;
+        else if (r == 0 && result < 0)
+            result = 0;
+    }
+
+    return result;
+}
+
+typedef HANDLE (WINAPI *PFN_AFMR)(PVOID, DWORD, PVOID, DWORD *);
+typedef BOOL (WINAPI *PFN_RFRE)(LPCWSTR, DWORD, PVOID);
+
+/* 採用的本地字型缺 CP936 旗標時，改以補過旗標的記憶體副本載入。原檔不變。 */
+static void fix_font_charset(const WCHAR *path, const char *name_u,
+                             PFN_AFRE add, BYTE *data, DWORD size) {
+    int r = patch_font_cp936(data, size);
+
+    if (r == 0) {
+        logf_("Font: %s 已宣告支援 CP936，不需修正", name_u);
+        return;
+    }
+
+    if (r < 0) {
+        warnf_("WARNING: %s 無法自動補 CP936 旗標，畫面可能不會套用此字型", name_u);
+        return;
+    }
+
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    PFN_AFMR add_mem = (PFN_AFMR)(void *)GetProcAddress(gdi, "AddFontMemResourceEx");
+    PFN_RFRE remove = (PFN_RFRE)(void *)GetProcAddress(gdi, "RemoveFontResourceExW");
+
+    if (!add_mem || !remove) {
+        warnf_("WARNING: 系統缺少字型 API，無法修正 %s", name_u);
+        return;
+    }
+
+    /* 先移除檔案版本，避免同名字型並存 */
+    remove(path, FR_PRIVATE, NULL);
+
+    DWORD count = 0;
+
+    if (add_mem(data, size, NULL, &count) && count > 0) {
+        logf_("Font: %s 未宣告支援 CP936，已在記憶體中補上旗標（原檔未修改）", name_u);
+        return;
+    }
+
+    add(path, FR_PRIVATE, NULL);
+    warnf_("WARNING: 記憶體字型載入失敗（錯誤碼 %lu），%s 維持原狀",
+           (unsigned long)GetLastError(), name_u);
+}
+
+static void check_font_charset(const WCHAR *path, const char *name_u, PFN_AFRE add) {
+    if (!g_encoding_enabled || !g_charset_fix)
+        return;
+
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    if (h == INVALID_HANDLE_VALUE) {
+        warnf_("WARNING: 無法開啟 %s 檢查 CP936 旗標", name_u);
+        return;
+    }
+
+    DWORD size = GetFileSize(h, NULL);
+    BYTE *data = NULL;
+    DWORD got = 0;
+
+    if (size != INVALID_FILE_SIZE && size > 0 && size <= MAX_PATCH_FONT)
+        data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, size);
+
+    if (data && ReadFile(h, data, size, &got, NULL) && got == size)
+        fix_font_charset(path, name_u, add, data, size);
+    else
+        warnf_("WARNING: 無法讀入 %s（過大或讀取失敗），略過 CP936 旗標檢查", name_u);
+
+    if (data)
+        HeapFree(GetProcessHeap(), 0, data);
+
+    CloseHandle(h);
+}
+
 static void load_private_fonts(void) {
     if (!g_local_font) {
         logf_("Font: LocalFont=0，不載入本地字型，使用 Face=%s", g_face);
@@ -2301,6 +2446,8 @@ static void load_private_fonts(void) {
     logf_("Font: 採用本地字型 %s（家族名稱 %s）；ini Face=%s 僅作備援", name_u, face_u, g_face);
 
     lstrcpynA(g_face, face_ansi, sizeof(g_face));
+
+    check_font_charset(path, name_u, add);
 }
 
 static void init(void) {

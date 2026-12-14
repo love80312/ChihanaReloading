@@ -1,0 +1,250 @@
+diff --git a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/ChihanaGBK.ini b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/ChihanaGBK.ini
+index 9adb7e6..1e77835 100644
+--- a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/ChihanaGBK.ini
++++ b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/ChihanaGBK.ini
+@@ -31,6 +31,10 @@ Face=LXGW Wenkai TC Medium
+ ; 一律使用 Face（例如資料夾剛好有別的字型檔，但你想用系統字型時）。
+ LocalFont=1
+ 
++; CharsetFix：1 = 採用的本地字型沒有宣告支援簡體中文（CP936）時，
++; 啟動時在記憶體中補上旗標，不修改字型檔（預設）；0 = 不處理。
++CharsetFix=1
++
+ ; FontDir：本地字型的資料夾。
+ ;   留空 = version.dll 所在資料夾（預設）。
+ ;   填子資料夾（例如 fonts）= 以 version.dll 所在資料夾為基準的相對路徑。
+diff --git a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/README.MD b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/README.MD
+index 4b69633..f054f2c 100644
+--- a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/README.MD
++++ b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/README.MD
+@@ -1,4 +1,4 @@
+-# ChihanaGBK v2.4.4.0
++# ChihanaGBK v2.4.5.0
+ 
+ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulator) 啟動下，讓遊戲正確顯示 GBK 文字。所有修補都在記憶體中進行，**原版 exe 不會被修改**。
+ 
+@@ -13,6 +13,12 @@ Kaguya 引擎用 x86 `version.dll` 代理 DLL：在「轉簡中」(Locale Emulat
+ 
+ 最低系統需求：Windows Vista 以上（使用 `FlsAlloc`、`InitOnceExecuteOnce`）。
+ 
++## v2.4.5.0 變更
++
++- **自動補 CP936 旗標**：只宣告 Big5 等字集的本地字型，Windows 在 `Charset=134` 下會換成別的字型。現在啟動時會在記憶體中補上旗標（原字型檔不變）。`[Font] CharsetFix=0` 可關閉。
++- 只處理資料夾內「被採用」的字型；`Face` 指定的系統字型不處理。OS/2 版本 0 的舊字型無法補，只寫警告。
++- 旗標不會增加字形：字型裡沒有的字仍由系統替代或顯示空白。
++
+ ## v2.4.4.0 變更
+ 
+ - **本地字型改為「`version.dll` 同資料夾」並自動採用**：不再需要 `fonts` 子資料夾。字型檔放在 `version.dll` 旁邊即可，載入後會讀出字型檔內的**家族名稱**自動當作字型，不必再讓 `Face` 與字型檔名稱相符。
+diff --git a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_gbk.c b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_gbk.c
+index 70d7e32..d5c2ea5 100644
+--- a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_gbk.c
++++ b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_gbk.c
+@@ -1,6 +1,6 @@
+ /* chihana_gbk.c -- version.dll 代理 DLL：讓 Kaguya 遊戲在簡中區域(ACP 936)下正確顯示指定 GBK 欄位
+  *
+- * ChihanaGBK v2.4.4.0
++ * ChihanaGBK v2.4.5.0
+  *
+  * 本版本修正 ReaderWrap 內 CP936 的 WCTMB 容量差 1 byte（沿用 v2.4.2.1）：
+  *   1. Query/Convert 配對不再依賴 Debug 設定。
+@@ -24,6 +24,8 @@
+  *  10. [Font] FontDir：啟動時以 FR_PRIVATE 載入資料夾內的 .ttf/.ttc/.otf，
+  *      字型不必安裝在系統（只對本程序有效，程序結束即釋放）。
+  *
++ * v2.4.5.0 變更：本地字型缺 CP936 旗標時在記憶體中補上（[Font] CharsetFix）。
++ *
+  * v2.4.4.0 變更（本地字型改為「DLL 同資料夾」並自動採用）：
+  *  11. 預設掃描 version.dll 所在資料夾（FontDir 留空）；FontDir 可指定子資料夾或絕對路徑，
+  *      相對路徑以 DLL 資料夾為基準。
+@@ -69,6 +71,7 @@ static int  g_show_errors = 1;      /* 1 = 原版 version.dll 載入失敗時顯
+ static char g_font_dir[MAX_PATH] = "";       /* 空字串 = DLL 所在資料夾；可填子資料夾或絕對路徑 */
+ static char g_font_file[MAX_PATH] = "";      /* 空字串 = 取檔名排序第一個 */
+ static int  g_local_font = 1;                /* 1 = 載入並採用 DLL 資料夾內的字型 */
++static int  g_charset_fix = 1;               /* 1 = 本地字型缺 CP936 旗標時在記憶體中補上 */
+ static int  g_debug = 0;
+ static int  g_encoding_enabled = 1;
+ static char g_logpath[MAX_PATH];
+@@ -1658,6 +1661,9 @@ static void read_ini(void) {
+             ini
+         ) != 0;
+ 
++    g_charset_fix =
++        GetPrivateProfileIntA("Font", "CharsetFix", 1, ini) != 0;
++
+     GetPrivateProfileStringA(
+         "Font",
+         "FontDir",
+@@ -2161,6 +2167,145 @@ static BOOL module_folder(HMODULE m, WCHAR *out, int cap) {
+     return TRUE;
+ }
+ 
++/* ---------------- 字型 CP936 旗標自動補齊（僅改記憶體） ---------------- */
++
++#define CP936_BYTE_MASK 0x04          /* ulCodePageRange1 bit 18 位於第 2 個位元組 */
++#define MAX_PATCH_FONT  (64UL * 1024UL * 1024UL)
++
++/*
++ * 在單一 sfnt（位移 base）的 OS/2 表補上 CP936 旗標。
++ * 回傳：1 = 已補上；0 = 本來就有；-1 = 無法處理（結構不符或 OS/2 版本 0）。
++ */
++static int patch_sfnt_cp936(BYTE *d, DWORD size, DWORD base) {
++    if (base > size || size - base < 12)
++        return -1;
++
++    DWORD tables = be16(d + base + 4);
++
++    for (DWORD i = 0; i < tables; i++) {
++        DWORD rec = base + 12 + i * 16;
++
++        if (rec > size || size - rec < 16)
++            return -1;
++
++        if (memcmp(d + rec, "OS/2", 4) != 0)
++            continue;
++
++        DWORD off = be32(d + rec + 8);
++        DWORD len = be32(d + rec + 12);
++
++        /* 版本 1 起才有 ulCodePageRange1（位移 78，4 bytes） */
++        if (off > size || len > size - off || len < 82 || be16(d + off) < 1)
++            return -1;
++
++        if (d[off + 79] & CP936_BYTE_MASK)
++            return 0;
++
++        d[off + 79] |= CP936_BYTE_MASK;
++        return 1;
++    }
++
++    return -1;
++}
++
++/* TTF／OTF／TTC。回傳值同上；TTC 只要有一個成員被補上就回 1。 */
++static int patch_font_cp936(BYTE *d, DWORD size) {
++    if (size < 12)
++        return -1;
++
++    if (memcmp(d, "ttcf", 4) != 0)
++        return patch_sfnt_cp936(d, size, 0);
++
++    DWORD n = be32(d + 8);
++    int result = -1;
++
++    if (n == 0 || n > 256 || size - 12 < n * 4)
++        return -1;
++
++    for (DWORD i = 0; i < n; i++) {
++        int r = patch_sfnt_cp936(d, size, be32(d + 12 + i * 4));
++
++        if (r == 1)
++            result = 1;
++        else if (r == 0 && result < 0)
++            result = 0;
++    }
++
++    return result;
++}
++
++typedef HANDLE (WINAPI *PFN_AFMR)(PVOID, DWORD, PVOID, DWORD *);
++typedef BOOL (WINAPI *PFN_RFRE)(LPCWSTR, DWORD, PVOID);
++
++/* 採用的本地字型缺 CP936 旗標時，改以補過旗標的記憶體副本載入。原檔不變。 */
++static void fix_font_charset(const WCHAR *path, const char *name_u,
++                             PFN_AFRE add, BYTE *data, DWORD size) {
++    int r = patch_font_cp936(data, size);
++
++    if (r == 0) {
++        logf_("Font: %s 已宣告支援 CP936，不需修正", name_u);
++        return;
++    }
++
++    if (r < 0) {
++        warnf_("WARNING: %s 無法自動補 CP936 旗標，畫面可能不會套用此字型", name_u);
++        return;
++    }
++
++    HMODULE gdi = GetModuleHandleA("gdi32.dll");
++    PFN_AFMR add_mem = (PFN_AFMR)(void *)GetProcAddress(gdi, "AddFontMemResourceEx");
++    PFN_RFRE remove = (PFN_RFRE)(void *)GetProcAddress(gdi, "RemoveFontResourceExW");
++
++    if (!add_mem || !remove) {
++        warnf_("WARNING: 系統缺少字型 API，無法修正 %s", name_u);
++        return;
++    }
++
++    /* 先移除檔案版本，避免同名字型並存 */
++    remove(path, FR_PRIVATE, NULL);
++
++    DWORD count = 0;
++
++    if (add_mem(data, size, NULL, &count) && count > 0) {
++        logf_("Font: %s 未宣告支援 CP936，已在記憶體中補上旗標（原檔未修改）", name_u);
++        return;
++    }
++
++    add(path, FR_PRIVATE, NULL);
++    warnf_("WARNING: 記憶體字型載入失敗（錯誤碼 %lu），%s 維持原狀",
++           (unsigned long)GetLastError(), name_u);
++}
++
++static void check_font_charset(const WCHAR *path, const char *name_u, PFN_AFRE add) {
++    if (!g_encoding_enabled || !g_charset_fix)
++        return;
++
++    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
++                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++
++    if (h == INVALID_HANDLE_VALUE) {
++        warnf_("WARNING: 無法開啟 %s 檢查 CP936 旗標", name_u);
++        return;
++    }
++
++    DWORD size = GetFileSize(h, NULL);
++    BYTE *data = NULL;
++    DWORD got = 0;
++
++    if (size != INVALID_FILE_SIZE && size > 0 && size <= MAX_PATCH_FONT)
++        data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, size);
++
++    if (data && ReadFile(h, data, size, &got, NULL) && got == size)
++        fix_font_charset(path, name_u, add, data, size);
++    else
++        warnf_("WARNING: 無法讀入 %s（過大或讀取失敗），略過 CP936 旗標檢查", name_u);
++
++    if (data)
++        HeapFree(GetProcessHeap(), 0, data);
++
++    CloseHandle(h);
++}
++
+ static void load_private_fonts(void) {
+     if (!g_local_font) {
+         logf_("Font: LocalFont=0，不載入本地字型，使用 Face=%s", g_face);
+@@ -2301,6 +2446,8 @@ static void load_private_fonts(void) {
+     logf_("Font: 採用本地字型 %s（家族名稱 %s）；ini Face=%s 僅作備援", name_u, face_u, g_face);
+ 
+     lstrcpynA(g_face, face_ansi, sizeof(g_face));
++
++    check_font_charset(path, name_u, add);
+ }
+ 
+ static void init(void) {
+diff --git a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_version.h b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_version.h
+index 54a1cc7..6327c34 100644
+--- a/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_version.h
++++ b/Kaguya/Kaguya_YaneKit/kaguya_version_DLL/chihana_version.h
+@@ -3,10 +3,10 @@
+ 
+ #define CHIHANA_VER_MAJOR 2
+ #define CHIHANA_VER_MINOR 4
+-#define CHIHANA_VER_PATCH 4
++#define CHIHANA_VER_PATCH 5
+ #define CHIHANA_VER_BUILD 0
+ 
+-#define CHIHANA_VER_STR "2.4.4.0"
+-#define CHIHANA_BUILD_DATE "2026-12-06"
++#define CHIHANA_VER_STR "2.4.5.0"
++#define CHIHANA_BUILD_DATE "2026-12-14"
+ 
+ #endif
